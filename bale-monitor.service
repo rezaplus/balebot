@@ -1,0 +1,18 @@
+[Unit]
+Description=Bale Web Monitor — Telegram Notifier
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=YOUR_LINUX_USERNAME
+WorkingDirectory=/home/YOUR_LINUX_USERNAME/bale-monitor
+ExecStart=/usr/bin/python3 /home/YOUR_LINUX_USERNAME/bale-monitor/monitor.py
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+Environment=DISPLAY=:99
+
+[Install]
+WantedBy=multi-user.target

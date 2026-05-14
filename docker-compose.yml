@@ -1,0 +1,31 @@
+services:
+  bale-monitor:
+    build: .
+    container_name: bale-monitor
+    profiles:
+      - monitor
+    volumes:
+      - ./config.json:/app/config.json
+      - ./session:/app/session
+    restart: unless-stopped
+    environment:
+      - TZ=UTC
+    # Uncomment if you want to override the default command
+    # command: ["python3", "monitor.py"]
+
+  bale-browser:
+    build:
+      context: .
+      dockerfile: Dockerfile.browser
+    container_name: bale-browser
+    profiles:
+      - login
+    volumes:
+      - ./session:/app/session
+    ports:
+      - "6080:6080"
+    environment:
+      - DISPLAY=:99
+      - USER=root
+      - TZ=UTC
+    restart: "no"

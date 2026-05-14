@@ -1,0 +1,31 @@
+FROM python:3.11-slim
+
+# Install ALL dependencies at build time (not runtime)
+RUN apt-get update && \
+    apt-get install -y \
+        xvfb \
+        x11vnc \
+        novnc \
+        websockify \
+        x11-utils \
+        x11-xserver-utils \
+        xdotool \
+        procps \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Install Python deps
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt && \
+    pip install playwright && \
+    playwright install chromium && \
+    playwright install-deps chromium
+
+COPY . .
+
+RUN chmod +x /app/entrypoint-browser.sh
+
+EXPOSE 6080
+
+CMD ["/app/entrypoint-browser.sh"]
