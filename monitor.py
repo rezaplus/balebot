@@ -62,6 +62,25 @@ async def send_telegram(bot_token: str, chat_id: str, text: str) -> bool:
         return False
 
 
+async def register_telegram_commands(bot_token: str) -> None:
+    """Register bot commands with Telegram so they appear in the / menu."""
+    url = f"https://api.telegram.org/bot{bot_token}/setMyCommands"
+    commands = [
+        {"command": "chats",   "description": "Show the last 5 Bale chats"},
+        {"command": "refresh", "description": "Reload the Bale web page"},
+        {"command": "help",    "description": "Show available commands"},
+    ]
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            r = await client.post(url, json={"commands": commands})
+            if r.status_code == 200:
+                log.info("Telegram bot commands registered")
+            else:
+                log.warning(f"Failed to register Telegram commands: {r.text}")
+    except Exception as e:
+        log.warning(f"Could not register Telegram commands: {e}")
+
+
 # ── Bale Monitor ──────────────────────────────────────────────────────────────
 class BaleMonitor:
     def __init__(self, config: dict):
@@ -73,6 +92,7 @@ class BaleMonitor:
         self.is_first_run = True
         self.page = None
         self.last_update_id = 0
+        self.active_call_caller: str | None = None  # Track active incoming call
         self.last_login_alert = None  # Track last alert time
         self.last_connection_alert = None  # Track last connection alert time
         self.was_connected = True  # Track previous connection state
@@ -355,7 +375,48 @@ class BaleMonitor:
     async def process_telegram_command(self, text: str):
         """Process incoming Telegram commands."""
         log.info(f"Received Telegram message: {text}")
-        
+
+        cmd = text.lower().split("@")[0]
+
+        if cmd == "/help":
+            await send_telegram(
+                self.bot_token,
+                self.chat_id,
+                "🤖 <b>Bale Monitor — Available Commands</b>\n\n"
+                "/chats — Show the last 5 Bale chats\n"
+                "/refresh — Reload the Bale web page\n"
+                "/help — Show this help message",
+            )
+            return
+
+        if cmd == "/refresh":
+            await send_telegram(
+                self.bot_token,
+                self.chat_id,
+                "🔄 <b>Refreshing page…</b>",
+            )
+            try:
+                await self.page.reload(wait_until="domcontentloaded", timeout=30000)
+                await self._wait_for_app(self.page)
+                await send_telegram(
+                    self.bot_token,
+                    self.chat_id,
+                    "✅ <b>Page refreshed successfully.</b>",
+                )
+                log.info("Page refreshed via Telegram /refresh command")
+            except Exception as e:
+                log.error(f"Refresh via Telegram failed: {e}")
+                await send_telegram(
+                    self.bot_token,
+                    self.chat_id,
+                    f"❌ <b>Refresh failed:</b> {e}",
+                )
+            return
+
+        if cmd != "/chats":
+            # Unknown command — ignore
+            return
+
         # First check if logged in
         is_logged_in = await self.check_login_status()
         if not is_logged_in:
@@ -367,11 +428,11 @@ class BaleMonitor:
                 "to log in first.",
             )
             return
-        
+
         # Fetch last 5 chats from the sidebar
         chats = await self.get_last_5_chats()
         log.info(f"Extracted {len(chats)} chats from Bale sidebar")
-        
+
         if not chats:
             await send_telegram(
                 self.bot_token,
@@ -380,7 +441,7 @@ class BaleMonitor:
                 "Make sure you are logged in and have at least one chat.",
             )
             return
-        
+
         # Format chat list for display
         message_text = "📋 <b>Last 5 Bale Chats:</b>\n\n"
         for i, chat in enumerate(chats, 1):
@@ -395,7 +456,7 @@ class BaleMonitor:
             if preview:
                 line += f"\n    💬 {preview}"
             message_text += line + "\n\n"
-        
+
         await send_telegram(
             self.bot_token,
             self.chat_id,
@@ -438,10 +499,14 @@ class BaleMonitor:
             await self._wait_for_app(page)
 
             log.info("Bale loaded. Starting message monitor loop...")
+            await register_telegram_commands(self.bot_token)
             await send_telegram(
                 self.bot_token,
                 self.chat_id,
-                "✅ <b>Bale Monitor started</b>\nYou will receive notifications for new messages.\nSend any message to get the last 5 messages.",
+                "✅ <b>Bale Monitor started</b>\nYou will receive notifications for new messages.\n\n"
+                "Commands:\n"
+                "• /chats — show last 5 chats\n"
+                "• /refresh — reload the Bale web page",
             )
 
             # Start Telegram message handler as a concurrent task
@@ -454,6 +519,7 @@ class BaleMonitor:
                 while True:
                     try:
                         await self._check_for_messages(page)
+                        await self._check_for_calls(page)
                     except PlaywrightTimeout:
                         log.warning("Page check timed out, retrying...")
                     except Exception as e:
@@ -571,6 +637,72 @@ class BaleMonitor:
         # Cleanup old keys to prevent memory growth (keep last 500)
         if len(self.seen_messages) > 500:
             self.seen_messages = set(list(self.seen_messages)[-500:])
+
+    async def _check_for_calls(self, page):
+        """Detect an incoming Bale call overlay and notify via Telegram."""
+        try:
+            caller = await page.evaluate("""
+                () => {
+                    // Strategy 1: data-sentry-component containing 'Call'
+                    const callComponents = document.querySelectorAll(
+                        '[data-sentry-component*="Call"], [data-sentry-component*="call"]'
+                    );
+                    for (let el of callComponents) {
+                        const comp = el.getAttribute('data-sentry-component') || '';
+                        // Skip call buttons inside open chats — only care about overlay/modal
+                        if (comp.includes('Button') || comp.includes('Icon')) continue;
+                        // Try to extract caller name from the overlay
+                        const nameEl = el.querySelector('.oUKPfP, [class*="name"], [class*="title"], h3, h4');
+                        const name = nameEl ? nameEl.textContent.trim() : 'Unknown';
+                        return name || '__call__';
+                    }
+
+                    // Strategy 2: class names with incoming/ringing/call
+                    const ringing = document.querySelector(
+                        '[class*="incoming"], [class*="ringing"], [class*="IncomingCall"]'
+                    );
+                    if (ringing) {
+                        const nameEl = ringing.querySelector('[class*="name"], [class*="title"], h3, h4');
+                        return (nameEl ? nameEl.textContent.trim() : null) || '__call__';
+                    }
+
+                    // Strategy 3: audio element playing (ringtone)
+                    const audios = Array.from(document.querySelectorAll('audio'));
+                    for (let a of audios) {
+                        if (!a.paused && !a.muted) {
+                            // Audio is playing — likely a ringtone; try to find caller name nearby
+                            const overlay = document.querySelector('[class*="call"], [class*="Call"]');
+                            if (overlay) {
+                                const nameEl = overlay.querySelector('[class*="name"], h3, h4');
+                                return (nameEl ? nameEl.textContent.trim() : null) || '__call__';
+                            }
+                        }
+                    }
+
+                    return null;  // No call detected
+                }
+            """)
+        except Exception as e:
+            log.error(f"Error checking for calls: {e}")
+            return
+
+        if caller:
+            # New call detected
+            if self.active_call_caller is None:
+                self.active_call_caller = caller
+                display = caller if caller != '__call__' else 'Unknown'
+                log.info(f"Incoming Bale call from: {display}")
+                now = datetime.now().strftime('%H:%M')
+                await send_telegram(
+                    self.bot_token,
+                    self.chat_id,
+                    f"📞 <b>Incoming Bale Call</b>\n"
+                    f"👤 <b>{display}</b> · {now}\n"
+                    f"Open Bale to answer.",
+                )
+        else:
+            # No call visible — reset so next call triggers again
+            self.active_call_caller = None
 
 
 # ── Entry Point ───────────────────────────────────────────────────────────────
